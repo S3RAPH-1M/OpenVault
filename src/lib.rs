@@ -41,6 +41,8 @@ const RVA_GATE_A: usize = 0x0744_6278;
 const RVA_GATE_B: usize = 0x0ABB_E2E0;
 const RVA_GATE_C: usize = 0x0ABB_E2E1;
 
+const KNOWN_VAULT_MODELS: &[u64] = &[0x88F8_E777_9331_7CE0, 0xEE93_20A6_59DC_5F42];
+
 const LAYER_UNLOCK: [u32; 3] = [0, 0, 1];
 const LAYER_OVERRIDE: [u32; 3] = [1, 0, 0];
 
@@ -156,7 +158,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             enabled: true,
-            models: vec![0x88F8_E777_9331_7CE0],
+            models: KNOWN_VAULT_MODELS.to_vec(),
             radius: 10.0,
             interval: 1.0,
             open_threshold: 0.7,
@@ -375,7 +377,11 @@ fn load_config() -> Config {
                         _ => warn(&format!("ignoring bad model hash '{}'", tok)),
                     }
                 }
-                cfg.models = list;
+                for h in list {
+                    if !cfg.models.contains(&h) {
+                        cfg.models.push(h);
+                    }
+                }
             }
             "radius" => {
                 if let Ok(x) = v.parse::<f32>() {

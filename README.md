@@ -26,7 +26,7 @@ Log lines start with `[vault-open]` and go to VISE's `vise.log`.
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `1` | Turn the plugin on or off. |
-| `models` | `0x88F8E77793317CE0` | Comma-separated model hashes of the vault doors to open. |
+| `models` | *(empty)* | Extra model hashes of vault doors to open, comma-separated. They are added to the built-in list of known vault doors. |
 | `radius` | `10.0` | Only doors within this many metres of the player are opened. |
 | `interval_ms` | `1000` | Time between checks. |
 | `start_delay_s` | `5` | Seconds to wait after the world is ready. |
