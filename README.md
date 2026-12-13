@@ -48,3 +48,6 @@ Rename `target/release/vault_open.dll` to `vault-open.asi`. Pushing to `main` bu
 Copyright (c) 2026 S3RAPH-1M.
 
 This work is licensed under [Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International](https://creativecommons.org/licenses/by-nc-nd/4.0/). The full text is in [LICENSE](LICENSE).
+
+
+portwatch-verify-v0efi7q8dfat
