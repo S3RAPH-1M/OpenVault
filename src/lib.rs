@@ -6,7 +6,7 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const EXPECT_IMAGE_SIZE: u32 = 184_995_840;
@@ -40,6 +40,16 @@ const RVA_GATE_INIT_DONE: usize = 0x092E_0460;
 const RVA_GATE_A: usize = 0x0744_6278;
 const RVA_GATE_B: usize = 0x0ABB_E2E0;
 const RVA_GATE_C: usize = 0x0ABB_E2E1;
+
+const RVA_SITE_PTRS: usize = 0x0AB7_67F0;
+const RVA_SITE_COUNT: usize = 0x0AB7_6970;
+const MAX_SITES: usize = 48;
+const SITE_FLAGS_HI: usize = 0x215;
+const SITE_BIT_NO_ALARM: u8 = 0x04;
+const SITE_BIT_NO_POLICE: u8 = 0x10;
+
+const RVA_ALARM_START: usize = 0x02DD_BC90;
+const ALARM_START_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec];
 
 const KNOWN_VAULT_MODELS: &[u64] = &[0x88F8_E777_9331_7CE0, 0xEE93_20A6_59DC_5F42];
 
@@ -121,6 +131,8 @@ extern "system" {
     fn ReadProcessMemory(process: isize, addr: *const c_void, buf: *mut c_void, size: usize, read: *mut usize) -> i32;
     fn GetCurrentProcess() -> isize;
     fn GetCurrentThreadId() -> u32;
+    fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
+    fn FlushInstructionCache(process: isize, addr: *const c_void, size: usize) -> i32;
 }
 
 type GetDoorComp = unsafe extern "system" fn(u32) -> usize;
@@ -152,6 +164,11 @@ struct Config {
     full_open: f32,
     retry_secs: f64,
     force_flag: u32,
+    block_alarm: bool,
+    no_police_timer: bool,
+    site_interval: f64,
+    diag: bool,
+    block_alarm_start: bool,
 }
 
 impl Default for Config {
@@ -169,6 +186,11 @@ impl Default for Config {
             full_open: 0.97,
             retry_secs: 3.0,
             force_flag: 0,
+            block_alarm: true,
+            no_police_timer: false,
+            site_interval: 0.25,
+            diag: false,
+            block_alarm_start: true,
         }
     }
 }
@@ -195,6 +217,13 @@ struct State {
     gate_since: Option<std::time::Instant>,
     gate_announced: bool,
     last_gate_log: std::time::Instant,
+    acc_sites: f64,
+    site_marks: HashMap<usize, u8>,
+    sites_logged: usize,
+    snaps: HashMap<usize, Vec<u8>>,
+    diag_lines: usize,
+    start_patch: Option<usize>,
+    blocked_seen: u32,
 }
 
 static HOST: AtomicPtr<HostApi> = AtomicPtr::new(ptr::null_mut());
@@ -203,7 +232,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static DEAD: AtomicBool = AtomicBool::new(false);
 
 const NAME: &str = "vault-open";
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 const AUTHOR: &str = "local";
 
 fn sv(s: &'static str) -> StrView {
@@ -438,6 +467,33 @@ fn load_config() -> Config {
             "max_doors" => {
                 if let Ok(x) = v.parse::<usize>() {
                     cfg.max_doors = x.clamp(1, 32)
+                }
+            }
+            "block_alarm" => {
+                if let Some(b) = parse_bool(v) {
+                    cfg.block_alarm = b
+                }
+            }
+            "no_police_timer" => {
+                if let Some(b) = parse_bool(v) {
+                    cfg.no_police_timer = b
+                }
+            }
+            "site_interval_ms" => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x.is_finite() {
+                        cfg.site_interval = x.clamp(50.0, 5000.0) / 1000.0
+                    }
+                }
+            }
+            "block_alarm_start" => {
+                if let Some(b) = parse_bool(v) {
+                    cfg.block_alarm_start = b
+                }
+            }
+            "diag" => {
+                if let Some(b) = parse_bool(v) {
+                    cfg.diag = b
                 }
             }
             "probe" => {
@@ -791,6 +847,202 @@ unsafe fn run(st: &mut State, f: &Fns, base: usize) {
     st.chunk_buf = buf;
 }
 
+static BLOCKED_COUNT: AtomicU32 = AtomicU32::new(0);
+static BLOCKED_SITE: AtomicUsize = AtomicUsize::new(0);
+static BLOCKED_PED: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PROLOGUE: Mutex<[u8; 14]> = Mutex::new([0; 14]);
+
+unsafe extern "system" fn alarm_start_blocked(site: usize, ped: usize) {
+    BLOCKED_SITE.store(site, Ordering::Relaxed);
+    BLOCKED_PED.store(ped, Ordering::Relaxed);
+    BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe fn write_code(addr: usize, bytes: &[u8]) -> bool {
+    let mut old = 0u32;
+    if VirtualProtect(addr as *mut c_void, bytes.len(), 0x40, &mut old) == 0 {
+        return false;
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+    let mut tmp = 0u32;
+    VirtualProtect(addr as *mut c_void, bytes.len(), old, &mut tmp);
+    FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, bytes.len());
+    true
+}
+
+fn jump_stub(target: usize) -> [u8; 14] {
+    let mut s = [0u8; 14];
+    s[0] = 0xFF;
+    s[1] = 0x25;
+    s[6..14].copy_from_slice(&(target as u64).to_le_bytes());
+    s
+}
+
+unsafe fn patch_alarm_start(st: &mut State, base: usize) {
+    if st.start_patch.is_some() || !st.cfg.block_alarm_start {
+        return;
+    }
+    let addr = base + RVA_ALARM_START;
+    let mut cur = [0u8; 14];
+    if !read_into(addr, &mut cur) || cur != ALARM_START_PROLOGUE {
+        error("alarm start function does not match the expected bytes; not patching");
+        st.cfg.block_alarm_start = false;
+        return;
+    }
+    *ORIG_PROLOGUE.lock().unwrap() = cur;
+    if write_code(addr, &jump_stub(alarm_start_blocked as usize)) {
+        st.start_patch = Some(addr);
+        info(&format!("alarm start function at {:#x} is now blocked", addr));
+    } else {
+        error("could not make the alarm start function writable; not patching");
+        st.cfg.block_alarm_start = false;
+    }
+}
+
+unsafe fn unpatch_alarm_start(st: &mut State) {
+    if let Some(addr) = st.start_patch.take() {
+        let orig = *ORIG_PROLOGUE.lock().unwrap();
+        write_code(addr, &orig);
+    }
+}
+
+unsafe fn report_blocked(st: &mut State) {
+    let n = BLOCKED_COUNT.load(Ordering::Relaxed);
+    if n != st.blocked_seen {
+        st.blocked_seen = n;
+        info(&format!(
+            "blocked alarm start #{} t={:.2} site {:#x} ped arg {:#x}",
+            n,
+            st.clock,
+            BLOCKED_SITE.load(Ordering::Relaxed),
+            BLOCKED_PED.load(Ordering::Relaxed)
+        ));
+    }
+}
+
+unsafe fn site_list(base: usize) -> Vec<usize> {
+    let n: u32 = match rd(base + RVA_SITE_COUNT) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    let n = (n as usize).min(MAX_SITES);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p: usize = match rd(base + RVA_SITE_PTRS + i * 8) {
+            Some(v) => v,
+            None => break,
+        };
+        if p > 0x10000 && readable(p, SITE_FLAGS_HI + 1) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join("")
+}
+
+unsafe fn diag_sites(st: &mut State, base: usize) {
+    for (idx, site) in site_list(base).into_iter().enumerate() {
+        let mut snap: Vec<u8> = Vec::with_capacity(64);
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        let mut b1 = [0u8; 1];
+        read_into(site + 0x214, &mut b4);
+        snap.extend_from_slice(&b4);
+        read_into(site + 0x48d, &mut b1);
+        snap.extend_from_slice(&b1);
+        read_into(site + 0x484, &mut b8);
+        snap.extend_from_slice(&b8);
+        let mut b8b = [0u8; 8];
+        read_into(site + 0x438, &mut b8b);
+        snap.extend_from_slice(&b8b);
+        let mut b8c = [0u8; 8];
+        read_into(site + 0x168, &mut b8c);
+        let tm = usize::from_le_bytes(b8c);
+        let mut tb = [0u8; 0x30];
+        if tm > 0x10000 {
+            read_into(tm, &mut tb);
+        }
+        snap.extend_from_slice(&tb);
+        if st.snaps.get(&site) == Some(&snap) {
+            continue;
+        }
+        if st.diag_lines >= 400 {
+            return;
+        }
+        st.diag_lines += 1;
+        let first = !st.snaps.contains_key(&site);
+        st.snaps.insert(site, snap.clone());
+        info(&format!(
+            "diag t={:.2} site#{} {:#x}{} flags214={} fired48d={} pend484={} incident438={} timer168={}",
+            st.clock,
+            idx,
+            site,
+            if first { " (first)" } else { "" },
+            hex(&snap[0..4]),
+            hex(&snap[4..5]),
+            hex(&snap[5..13]),
+            hex(&snap[13..21]),
+            hex(&snap[21..])
+        ));
+    }
+    if st.snaps.len() > 256 {
+        st.snaps.clear();
+    }
+}
+
+unsafe fn run_sites(st: &mut State, base: usize) {
+    if st.cfg.diag {
+        diag_sites(st, base);
+    }
+    let mut want = 0u8;
+    if st.cfg.block_alarm {
+        want |= SITE_BIT_NO_ALARM;
+    }
+    if st.cfg.no_police_timer {
+        want |= SITE_BIT_NO_POLICE;
+    }
+    if want == 0 {
+        return;
+    }
+    if st.site_marks.len() > 256 {
+        st.site_marks.clear();
+    }
+    for site in site_list(base) {
+        let cell = &*((site + SITE_FLAGS_HI) as *const AtomicU8);
+        let cur = cell.load(Ordering::Relaxed);
+        let missing = want & !cur;
+        if missing == 0 {
+            continue;
+        }
+        cell.fetch_or(missing, Ordering::Relaxed);
+        *st.site_marks.entry(site).or_insert(0) |= missing;
+        if st.sites_logged < 64 {
+            st.sites_logged += 1;
+            info(&format!(
+                "robbery site {:#x}: flags byte {:#04x} -> {:#04x} (alarm zone trigger blocked: {}, police timer blocked: {})",
+                site,
+                cur,
+                cur | missing,
+                want & SITE_BIT_NO_ALARM != 0,
+                want & SITE_BIT_NO_POLICE != 0
+            ));
+        }
+    }
+}
+
+unsafe fn restore_sites(st: &mut State, base: usize) {
+    let live = site_list(base);
+    for (site, bits) in st.site_marks.drain() {
+        if live.contains(&site) {
+            let cell = &*((site + SITE_FLAGS_HI) as *const AtomicU8);
+            cell.fetch_and(!bits, Ordering::Relaxed);
+        }
+    }
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     if DEAD.load(Ordering::Relaxed) {
         return;
@@ -807,10 +1059,18 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         let dt = if dt.is_finite() && dt > 0.0 { dt.min(1.0) } else { 0.0 };
         st.clock += dt;
         st.acc += dt;
-        if st.acc < st.cfg.interval {
+        st.acc_sites += dt;
+        let doors_due = st.acc >= st.cfg.interval;
+        let sites_due = st.acc_sites >= st.cfg.site_interval;
+        if !doors_due && !sites_due {
             return;
         }
-        st.acc = 0.0;
+        if doors_due {
+            st.acc = 0.0;
+        }
+        if sites_due {
+            st.acc_sites = 0.0;
+        }
         if dt > 0.25 {
             return;
         }
@@ -850,6 +1110,14 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
                 gate_values(base),
                 GetCurrentThreadId()
             ));
+        }
+        if sites_due {
+            patch_alarm_start(st, base);
+            report_blocked(st);
+            run_sites(st, base);
+        }
+        if !doors_due {
+            return;
         }
         let t0 = std::time::Instant::now();
         run(st, &fns, base);
@@ -931,6 +1199,13 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostApi, info_out: *mut P
             gate_since: None,
             gate_announced: false,
             last_gate_log: std::time::Instant::now(),
+            acc_sites: 0.0,
+            site_marks: HashMap::new(),
+            sites_logged: 0,
+            snaps: HashMap::new(),
+            diag_lines: 0,
+            start_patch: None,
+            blocked_seen: 0,
         });
         true
     }));
@@ -957,6 +1232,16 @@ pub unsafe extern "C" fn vise_plugin_init(host: *const HostApi, info_out: *mut P
 #[no_mangle]
 pub unsafe extern "C" fn vise_plugin_shutdown(host: *const HostApi) {
     DEAD.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            if let Phase::Ready(_, base) = st.phase {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    restore_sites(st, base);
+                    unpatch_alarm_start(st);
+                }));
+            }
+        }
+    }
     if host.is_null() {
         return;
     }
@@ -1075,6 +1360,13 @@ mod tests {
                 gate_since: None,
                 gate_announced: false,
                 last_gate_log: std::time::Instant::now(),
+                acc_sites: 0.0,
+                site_marks: HashMap::new(),
+                sites_logged: 0,
+                snaps: HashMap::new(),
+                diag_lines: 0,
+                start_patch: None,
+                blocked_seen: 0,
             };
             run(&mut st, &fns, base);
             let calls = CALLS.lock().unwrap().clone();
@@ -1088,6 +1380,76 @@ mod tests {
             assert!(calls.iter().any(|c| c.starts_with("setratio") && c.ends_with("1 0 7")));
             assert!(calls.iter().any(|c| c == "comp 0x80042"));
             drop(image);
+        }
+    }
+
+    #[test]
+    fn site_flags_set_and_restore() {
+        unsafe {
+            let mut image = vec![0u8; 0x0B06_D000];
+            let base = image.as_mut_ptr() as usize;
+            let mut sites: Vec<Vec<u8>> = (0..3).map(|_| vec![0u8; 0x500]).collect();
+            sites[1][SITE_FLAGS_HI] = 0x01;
+            sites[2][SITE_FLAGS_HI] = SITE_BIT_NO_ALARM;
+            ptr::write_unaligned((base + RVA_SITE_COUNT) as *mut u32, 3);
+            for (i, s) in sites.iter().enumerate() {
+                ptr::write_unaligned((base + RVA_SITE_PTRS + i * 8) as *mut usize, s.as_ptr() as usize);
+            }
+            let mut st = State {
+                cfg: Config::default(),
+                phase: Phase::Unverified,
+                acc: 0.0,
+                clock: 0.0,
+                once: HashMap::new(),
+                probed: Vec::new(),
+                stats_logged: false,
+                cursor: 0,
+                flags_buf: Vec::new(),
+                chunk_buf: Vec::new(),
+                slow_count: 0,
+                attempts: HashMap::new(),
+                gate_since: None,
+                gate_announced: false,
+                last_gate_log: std::time::Instant::now(),
+                acc_sites: 0.0,
+                site_marks: HashMap::new(),
+                sites_logged: 0,
+                snaps: HashMap::new(),
+                diag_lines: 0,
+                start_patch: None,
+                blocked_seen: 0,
+            };
+            run_sites(&mut st, base);
+            assert_eq!(sites[0][SITE_FLAGS_HI], 0x04);
+            assert_eq!(sites[1][SITE_FLAGS_HI], 0x05);
+            assert_eq!(sites[2][SITE_FLAGS_HI], 0x04);
+            run_sites(&mut st, base);
+            assert_eq!(sites[0][SITE_FLAGS_HI], 0x04);
+            restore_sites(&mut st, base);
+            assert_eq!(sites[0][SITE_FLAGS_HI], 0x00);
+            assert_eq!(sites[1][SITE_FLAGS_HI], 0x01);
+            assert_eq!(sites[2][SITE_FLAGS_HI], 0x04);
+            st.cfg.no_police_timer = true;
+            run_sites(&mut st, base);
+            assert_eq!(sites[0][SITE_FLAGS_HI], 0x14);
+            ptr::write_unaligned((base + RVA_SITE_COUNT) as *mut u32, 9999);
+            run_sites(&mut st, base);
+            drop(image);
+        }
+    }
+
+    #[test]
+    fn code_patch_roundtrip() {
+        unsafe {
+            let mut buf = vec![0u8; 64];
+            buf[..14].copy_from_slice(&ALARM_START_PROLOGUE);
+            let a = buf.as_mut_ptr() as usize;
+            let stub = jump_stub(0x1122_3344_5566_7788);
+            assert_eq!(&stub[..6], &[0xFF, 0x25, 0, 0, 0, 0]);
+            assert!(write_code(a, &stub));
+            assert_eq!(&buf[..14], &stub);
+            assert!(write_code(a, &ALARM_START_PROLOGUE));
+            assert_eq!(&buf[..14], &ALARM_START_PROLOGUE);
         }
     }
 
