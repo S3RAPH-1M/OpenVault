@@ -53,6 +53,10 @@ cargo build --release --locked
 
 Rename `target/release/vault_open.dll` to `vault-open.asi`. Pushing to `main` builds and publishes a release automatically.
 
+## Linux (PengVIn)
+
+[`pengvin/`](pengvin) holds a native Linux build of the same mod for PengVIn. See its [README](pengvin/README.md).
+
 ## License
 
 Copyright (c) 2026 S3RAPH-1M.

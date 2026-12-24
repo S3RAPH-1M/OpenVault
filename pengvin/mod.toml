@@ -1,0 +1,7 @@
+name = "Open Vault"
+version = "0.2.0"
+author = "S3RAPH-1M"
+description = "Opens nearby bank vault doors and stops the vault's timed alarm."
+library = "libopen_vault.so"
+abi = "1.2"
+enabled = false
