@@ -1,0 +1,3 @@
+# PengVIn's launcher builds the mod in this folder. Its installer sets up this Rust version without making it the default.
+[toolchain]
+channel = "1.100.1"
